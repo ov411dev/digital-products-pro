@@ -364,26 +364,48 @@ final class DPPA_Workflow_Admin {
 			);
 		}
 
-		DPPA_Dashboard_Provider::clear_cache();
+		$workflow_result = DPPA_Workflow_Result::normalize( $result );
 
-		$message = __(
-			'Workflow executed successfully.',
-			'digital-products-pro-automation'
-		);
-
-		if (
-			is_array( $result ) &&
-			isset( $result['message'] ) &&
-			is_string( $result['message'] ) &&
-			'' !== trim( $result['message'] )
-		) {
-			$message = sanitize_text_field( $result['message'] );
+		if ( is_wp_error( $workflow_result ) ) {
+			self::redirect_with_notice(
+				'error',
+				$workflow_result->get_error_message()
+			);
 		}
 
-		self::redirect_with_notice(
-			'success',
-			$message
+		$result_key = sprintf(
+			'dppa_workflow_result_%d_%s',
+			get_current_user_id(),
+			md5( $workflow_id )
 		);
+
+		set_transient(
+			$result_key,
+			$workflow_result,
+			10 * MINUTE_IN_SECONDS
+		);
+
+		DPPA_Dashboard_Provider::clear_cache();
+
+		$message = isset( $workflow_result['message'] )
+			? (string) $workflow_result['message']
+			: __(
+				'Workflow executed successfully.',
+				'digital-products-pro-automation'
+			);
+
+		$redirect_url = add_query_arg(
+			array(
+				'page'         => 'dppa-run-workflow',
+				'workflow_id'  => $workflow_id,
+				'dppa_notice'  => 'success',
+				'dppa_message' => rawurlencode( $message ),
+			),
+			admin_url( 'admin.php' )
+		);
+
+		wp_safe_redirect( $redirect_url );
+		exit;
 	}
 
 	/**
@@ -442,7 +464,7 @@ final class DPPA_Workflow_Admin {
 	}
 
 	/**
-	 * Render the workflow parameter form.
+	 * Render the workflow run page.
 	 *
 	 * @return void
 	 */
@@ -472,6 +494,9 @@ final class DPPA_Workflow_Admin {
 			);
 		}
 
+		/*
+		* Load workflow capabilities from discovery.
+		*/
 		$workflow = DPPA_Workflow_Discovery_Provider::get( $workflow_id );
 
 		if ( is_wp_error( $workflow ) ) {
@@ -519,27 +544,60 @@ final class DPPA_Workflow_Admin {
 			);
 		}
 
-		$schema = DPPA_Workflow_Schema_Provider::get( $workflow_id );
-
-		$schema_error = is_wp_error( $schema )
-			? $schema->get_error_message()
+		/*
+		* Default metadata comes from discovery.
+		*/
+		$schema_error       = '';
+		$parameter_schema   = array();
+		$schema_title       = isset( $workflow['name'] )
+			? sanitize_text_field( (string) $workflow['name'] )
+			: '';
+		$schema_description = isset( $workflow['description'] )
+			? sanitize_textarea_field( (string) $workflow['description'] )
 			: '';
 
-		$parameter_schema = ! is_wp_error( $schema ) &&
-			isset( $schema['parameters'] ) &&
-			is_array( $schema['parameters'] )
-			? $schema['parameters']
-			: array();
+		/*
+		* Fetch a parameter schema only when the workflow declares one.
+		*/
+		if ( ! empty( $workflow['has_schema'] ) ) {
+			$schema = DPPA_Workflow_Schema_Provider::get( $workflow_id );
 
-		$schema_title = ! is_wp_error( $schema ) &&
-			isset( $schema['title'] )
-			? sanitize_text_field( (string) $schema['title'] )
-			: '';
+			if ( is_wp_error( $schema ) ) {
+				$schema_error = $schema->get_error_message();
+			} else {
+				$parameter_schema = isset( $schema['parameters'] ) &&
+					is_array( $schema['parameters'] )
+					? $schema['parameters']
+					: array();
 
-		$schema_description = ! is_wp_error( $schema ) &&
-			isset( $schema['description'] )
-			? sanitize_textarea_field( (string) $schema['description'] )
-			: '';
+				if ( isset( $schema['title'] ) ) {
+					$schema_title = sanitize_text_field(
+						(string) $schema['title']
+					);
+				}
+
+				if ( isset( $schema['description'] ) ) {
+					$schema_description = sanitize_textarea_field(
+						(string) $schema['description']
+					);
+				}
+			}
+		}
+
+		/*
+		* Retrieve the most recent result for this user/workflow.
+		*/
+		$result_key = sprintf(
+			'dppa_workflow_result_%d_%s',
+			get_current_user_id(),
+			md5( $workflow_id )
+		);
+
+		$last_result = get_transient( $result_key );
+
+		if ( is_array( $last_result ) ) {
+			delete_transient( $result_key );
+		}
 		?>
 		<div class="wrap dppa-run-workflow-page">
 			<h1>
@@ -555,10 +613,27 @@ final class DPPA_Workflow_Admin {
 				?>
 			</h1>
 
+			<?php if ( is_array( $last_result ) ) : ?>
+				<?php self::render_workflow_result( $last_result ); ?>
+			<?php endif; ?>
+
 			<?php if ( '' !== $schema_description ) : ?>
 				<p class="description">
 					<?php echo esc_html( $schema_description ); ?>
 				</p>
+			<?php endif; ?>
+
+			<?php if ( ! empty( $workflow['deprecated'] ) ) : ?>
+				<div class="notice notice-warning inline">
+					<p>
+						<?php
+						esc_html_e(
+							'This workflow is deprecated and may be removed in a future version.',
+							'digital-products-pro-automation'
+						);
+						?>
+					</p>
+				</div>
 			<?php endif; ?>
 
 			<?php if ( '' !== $schema_error ) : ?>
@@ -1014,6 +1089,131 @@ final class DPPA_Workflow_Admin {
 			<?php echo ! empty( $field['required'] ) ? 'required' : ''; ?>
 		>
 		<?php
+	}
+
+	/**
+	 * Render a normalized workflow result.
+	 *
+	 * @param array<string, mixed> $workflow_result Workflow result.
+	 * @return void
+	 */
+	private static function render_workflow_result( $workflow_result ) {
+		$result = isset( $workflow_result['result'] ) &&
+			is_array( $workflow_result['result'] )
+			? $workflow_result['result']
+			: array();
+
+		$title = isset( $result['title'] )
+			? (string) $result['title']
+			: '';
+
+		$summary = isset( $result['summary'] )
+			? (string) $result['summary']
+			: '';
+
+		$data = isset( $result['data'] ) &&
+			is_array( $result['data'] )
+			? $result['data']
+			: array();
+
+		$links = isset( $result['links'] ) &&
+			is_array( $result['links'] )
+			? $result['links']
+			: array();
+		?>
+		<div class="notice notice-success inline dppa-workflow-result">
+			<?php if ( '' !== $title ) : ?>
+				<h2><?php echo esc_html( $title ); ?></h2>
+			<?php endif; ?>
+
+			<?php if ( '' !== $summary ) : ?>
+				<p><?php echo esc_html( $summary ); ?></p>
+			<?php endif; ?>
+
+			<?php if ( ! empty( $data ) ) : ?>
+				<table class="widefat striped">
+					<tbody>
+						<?php foreach ( $data as $key => $value ) : ?>
+							<tr>
+								<th scope="row">
+									<?php
+									echo esc_html(
+										ucwords(
+											str_replace(
+												'_',
+												' ',
+												(string) $key
+											)
+										)
+									);
+									?>
+								</th>
+
+								<td>
+									<?php
+									echo esc_html(
+										self::format_result_value( $value )
+									);
+									?>
+								</td>
+							</tr>
+						<?php endforeach; ?>
+					</tbody>
+				</table>
+			<?php endif; ?>
+
+			<?php if ( ! empty( $links ) ) : ?>
+				<p>
+					<?php foreach ( $links as $link ) : ?>
+						<?php
+						if (
+							! is_array( $link ) ||
+							empty( $link['label'] ) ||
+							empty( $link['url'] )
+						) {
+							continue;
+						}
+						?>
+						<a
+							class="button button-secondary"
+							href="<?php echo esc_url( $link['url'] ); ?>"
+							target="_blank"
+							rel="noopener noreferrer"
+						>
+							<?php echo esc_html( $link['label'] ); ?>
+						</a>
+					<?php endforeach; ?>
+				</p>
+			<?php endif; ?>
+		</div>
+		<?php
+	}
+
+	/**
+	 * Format a workflow result value for display.
+	 *
+	 * @param mixed $value Result value.
+	 * @return string
+	 */
+	private static function format_result_value( $value ) {
+		if ( is_bool( $value ) ) {
+			return $value
+				? __( 'Yes', 'digital-products-pro-automation' )
+				: __( 'No', 'digital-products-pro-automation' );
+		}
+
+		if ( is_array( $value ) ) {
+			return (string) wp_json_encode(
+				$value,
+				JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE
+			);
+		}
+
+		if ( null === $value ) {
+			return '—';
+		}
+
+		return (string) $value;
 	}
 }
 
